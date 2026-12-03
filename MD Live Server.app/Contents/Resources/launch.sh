@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
 APP_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-if [ ! -f "$APP_ROOT/md-server.mjs" ]; then
+if [ ! -f "$APP_ROOT/target/release/md-live-server" ]; then
   APP_ROOT="/Volumes/Data/App/MD Live Server"
 fi
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$HOME/.volta/bin:$HOME/.fnm/current/bin:$PATH"
-if [ -d "$HOME/.nvm/versions/node" ]; then
-  NVM_LATEST="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | tail -n 1)"
-  [ -n "$NVM_LATEST" ] && export PATH="$NVM_LATEST:$PATH"
-fi
 
-NODE_BIN="$(command -v node || true)"
-if [ -z "$NODE_BIN" ]; then
-  osascript -e 'display alert "MD Live Server" message "Không tìm thấy Node.js. Vui lòng cài đặt Node.js >= 18." as critical'
+RUST_BIN="$APP_ROOT/target/release/md-live-server"
+if [ ! -x "$RUST_BIN" ]; then
+  osascript -e 'display alert "MD Live Server" message "Không tìm thấy binary target/release/md-live-server." as critical'
   exit 1
 fi
 
@@ -27,5 +23,5 @@ if curl -fsS --max-time 1 "http://localhost:${PORT}/api/workspace" 2>/dev/null |
 fi
 
 cd "$APP_ROOT"
-nohup "$NODE_BIN" "$APP_ROOT/md-server.mjs" > "$APP_ROOT/.server.log" 2>&1 < /dev/null &
+nohup "$RUST_BIN" > "$APP_ROOT/.server.log" 2>&1 < /dev/null &
 exit 0

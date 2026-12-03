@@ -1,0 +1,25 @@
+[package]
+name = "md-live-server"
+version = "2.0.0"
+edition = "2024"
+description = "Lightweight Rust Live Markdown Documentation Server with Native App, Tree Cache, Mermaid & Multi-Agent/Provider Integration"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt", "macros", "net", "process", "fs", "sync", "time", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pulldown-cmark = "0.13"
+walkdir = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+async-stream = "0.3"
+chrono = "0.4"
+notify = "8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
