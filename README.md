@@ -10,6 +10,16 @@
 
 ---
 
+## 📸 Giao diện thực tế
+
+### Màn hình chính (Chọn thư mục / Kéo thả / Mở gần đây)
+![MD Live Server Welcome](docs/screenshots/welcome.png)
+
+### Xem Markdown & Vẽ sơ đồ Mermaid offline
+![MD Live Server Mermaid Preview](docs/screenshots/mermaid-preview.png)
+
+---
+
 ## ✨ Tính năng nổi bật
 
 - ⚡ **Siêu nhẹ với Rust**: Binary độc lập `~3 MB`, server chỉ tốn `~15 MB RAM`, `0% CPU` khi đứng yên, không cần cài Node.js.
