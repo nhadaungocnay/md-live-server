@@ -28,7 +28,8 @@
   "author": "nhadaungocnay",
   "license": "MIT",
   "dependencies": {
-    "marked": "^15.0.7"
+    "marked": "^15.0.7",
+    "mermaid": "^12.4.1"
   },
   "engines": {
     "node": ">=18.0.0"

@@ -4,7 +4,7 @@ if [ ! -f "$APP_ROOT/md-server.mjs" ]; then
   APP_ROOT="/Volumes/Data/App/MD Live Server"
 fi
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.volta/bin:$HOME/.fnm/current/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$HOME/.volta/bin:$HOME/.fnm/current/bin:$PATH"
 if [ -d "$HOME/.nvm/versions/node" ]; then
   NVM_LATEST="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | tail -n 1)"
   [ -n "$NVM_LATEST" ] && export PATH="$NVM_LATEST:$PATH"

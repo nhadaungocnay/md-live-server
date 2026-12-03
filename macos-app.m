@@ -70,7 +70,7 @@
 
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) DropWebView *webView;
 @property (nonatomic, assign) NSInteger serverPort;
@@ -107,8 +107,37 @@
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
-    [sender orderOut:nil];
-    return NO;
+    return YES;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    return YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    NSString *urlStr = [NSString stringWithFormat:@"http://localhost:%ld/api/shutdown", (long)self.serverPort];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 0.8;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)));
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    if ([message.name isEqualToString:@"appControl"] && [message.body isKindOfClass:[NSString class]]) {
+        if ([(NSString *)message.body isEqualToString:@"quit"]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp terminate:nil];
+            });
+        }
+    }
 }
 
 - (void)resolvePathsAndPort {
@@ -170,6 +199,7 @@
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     [config.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+    [config.userContentController addScriptMessageHandler:self name:@"appControl"];
     self.webView = [[DropWebView alloc] initWithFrame:rect configuration:config];
     self.webView.UIDelegate = self;
     self.webView.navigationDelegate = self;

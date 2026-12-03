@@ -25,6 +25,7 @@ npm-debug.log*
 
 # Local app runtime state & dropped workspace
 .md-server-config.json
+.md-tree-cache.json
 .dropped/
 .server.log
 ._*

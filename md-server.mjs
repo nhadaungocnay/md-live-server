@@ -13,6 +13,11 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import { spawn, execFile } from 'child_process';
 import { marked } from 'marked';
+import {
+  mergeAgentConfig,
+  sanitizeAgentsForClient,
+  streamAgentResponse,
+} from './agent-providers.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const APP_ROOT = path.dirname(__filename);
@@ -109,8 +114,9 @@ const FORCE_BROWSER = args.includes('--browser');
 const AGENT_ENABLED = !args.includes('--no-agent') && process.env.AGENT_ENABLED !== 'false';
 const AGENT_COMMAND = getArgValue(['--agent-cmd'], process.env.AGENT_COMMAND || 'agy --continue --print');
 
-// --- 3. Persistent Workspace Configuration (.md-server-config.json) ---
+// --- 3. Persistent Workspace & Tree Cache Configuration ---
 const CONFIG_FILE = path.join(APP_ROOT, '.md-server-config.json');
+const TREE_CACHE_FILE = path.join(APP_ROOT, '.md-tree-cache.json');
 const DROPPED_DIR = path.join(APP_ROOT, '.dropped');
 const MAX_RECENT_DIRS = 12;
 const MAX_DROP_BYTES = 50 * 1024 * 1024; // 50 MB
@@ -137,12 +143,13 @@ function loadConfig() {
         typeof parsed.currentDir === 'string' && parsed.currentDir !== DROPPED_DIR && isExistingDir(parsed.currentDir)
           ? parsed.currentDir
           : null;
-      return { currentDir, recentDirs };
+      const agents = mergeAgentConfig(parsed.agents, AGENT_COMMAND);
+      return { currentDir, recentDirs, agents };
     }
   } catch (err) {
     console.error('[config read error]', err.message);
   }
-  return { currentDir: null, recentDirs: [] };
+  return { currentDir: null, recentDirs: [], agents: mergeAgentConfig(null, AGENT_COMMAND) };
 }
 
 function saveConfig(cfg) {
@@ -152,10 +159,41 @@ function saveConfig(cfg) {
       recentDirs: (cfg.recentDirs || [])
         .filter(d => typeof d === 'string' && d !== DROPPED_DIR && isExistingDir(d))
         .slice(0, MAX_RECENT_DIRS),
+      agents: cfg.agents || mergeAgentConfig(null, AGENT_COMMAND),
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(clean, null, 2), 'utf8');
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(CONFIG_FILE, 0o600);
+      } catch {}
+    }
   } catch (err) {
     console.error('[config write error]', err.message);
+  }
+}
+
+function loadTreeCache() {
+  try {
+    if (fs.existsSync(TREE_CACHE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(TREE_CACHE_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.error('[tree-cache read error]', err.message);
+  }
+  return {};
+}
+
+let treeDiskCache = loadTreeCache();
+const inMemoryTreeCache = new Map();
+
+function saveTreeCache() {
+  try {
+    fs.writeFileSync(TREE_CACHE_FILE, JSON.stringify(treeDiskCache), 'utf8');
+  } catch (err) {
+    console.error('[tree-cache write error]', err.message);
   }
 }
 
@@ -203,9 +241,10 @@ function getNotesDir() {
     : path.join(currentDir, '.notes');
 }
 
-// --- 4. Live Reload Watcher & SSE Clients ---
+// --- 4. Live Reload Watcher (Single Active File) & SSE Clients ---
 const sseClients = new Set();
 let fsWatcher = null;
+let watchedFilePath = null;
 let reloadTimer = null;
 
 function broadcastEvent(eventName, data) {
@@ -219,41 +258,31 @@ function broadcastEvent(eventName, data) {
   }
 }
 
-function restartWatcher() {
+function watchActiveFile(absFilePath) {
+  const target = absFilePath ? path.resolve(absFilePath) : null;
+  if (target === watchedFilePath && (target === null || fsWatcher !== null)) {
+    return;
+  }
+
   if (fsWatcher) {
     try {
       fsWatcher.close();
     } catch {}
     fsWatcher = null;
   }
+  watchedFilePath = target;
 
-  if (!isExistingDir(currentDir)) return;
-
-  const onFsEvent = (_eventType, filename) => {
-    const fname = filename ? String(filename) : '';
-    if (
-      fname.includes('.notes') ||
-      fname.includes('.git') ||
-      fname.includes('node_modules') ||
-      path.basename(fname).startsWith('._')
-    ) {
-      return;
-    }
-    clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(() => {
-      broadcastEvent('reload', { file: fname.replace(/\\/g, '/'), ts: Date.now() });
-    }, 200);
-  };
+  if (!target || !fs.existsSync(target)) return;
 
   try {
-    fsWatcher = fs.watch(currentDir, { recursive: true }, onFsEvent);
+    fsWatcher = fs.watch(target, () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        broadcastEvent('reload', { file: path.basename(target), ts: Date.now() });
+      }, 200);
+    });
     fsWatcher.on('error', () => {});
-  } catch {
-    try {
-      fsWatcher = fs.watch(currentDir, onFsEvent);
-      fsWatcher.on('error', () => {});
-    } catch {}
-  }
+  } catch {}
 }
 
 function setWorkspaceDir(newDir, { saveRecent = true, label = null } = {}) {
@@ -273,7 +302,7 @@ function setWorkspaceDir(newDir, { saveRecent = true, label = null } = {}) {
     saveConfig(config);
   }
 
-  restartWatcher();
+  watchActiveFile(null);
   broadcastEvent('workspace', { currentDir, isDroppedWorkspace: currentDir === DROPPED_DIR });
   console.log(`[workspace] Switched to: ${currentDir}`);
   return currentDir;
@@ -526,15 +555,14 @@ function isMdLiveServerRunning(port) {
   });
 }
 
-// --- 8. HTML Shell & UI ---
+// --- 8. Tree Cache & HTML Shell / UI ---
 function naturalCompare(a, b) {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 }
 
-function buildFileTree(files) {
+function buildFileTree(relFiles) {
   const root = { name: '', relPath: '', dirs: new Map(), files: [], totalFiles: 0 };
-  for (const f of files) {
-    const rel = path.relative(currentDir, f).replace(/\\/g, '/');
+  for (const rel of relFiles) {
     const parts = rel.split('/').filter(Boolean);
     if (parts.length === 0) continue;
 
@@ -552,6 +580,40 @@ function buildFileTree(files) {
     cur.files.push({ name: parts[parts.length - 1], rel });
   }
   return root;
+}
+
+function syncWorkspaceTree(dir = currentDir, { persist = true } = {}) {
+  const absFiles = walk(dir);
+  const relFiles = absFiles.map(f => path.relative(dir, f).replace(/\\/g, '/'));
+  const updatedAt = new Date().toISOString();
+  const tree = buildFileTree(relFiles);
+  const entry = { updatedAt, files: relFiles, tree };
+  inMemoryTreeCache.set(dir, entry);
+
+  if (persist && dir !== DROPPED_DIR) {
+    treeDiskCache[dir] = { updatedAt, files: relFiles };
+    saveTreeCache();
+  }
+  return entry;
+}
+
+function getWorkspaceTreeData(dir = currentDir, { forceSync = false } = {}) {
+  if (!forceSync) {
+    const mem = inMemoryTreeCache.get(dir);
+    if (mem) return mem;
+
+    const diskEntry = dir !== DROPPED_DIR ? treeDiskCache[dir] : null;
+    if (diskEntry && Array.isArray(diskEntry.files)) {
+      const entry = {
+        updatedAt: diskEntry.updatedAt || new Date().toISOString(),
+        files: diskEntry.files,
+        tree: buildFileTree(diskEntry.files),
+      };
+      inMemoryTreeCache.set(dir, entry);
+      return entry;
+    }
+  }
+  return syncWorkspaceTree(dir, { persist: dir !== DROPPED_DIR });
 }
 
 function renderTreeNode(node, currentRel, depth, expandTopDefault) {
@@ -588,13 +650,12 @@ function renderTreeNode(node, currentRel, depth, expandTopDefault) {
   return html;
 }
 
-function fileTreeHtml(files, currentRel) {
-  if (files.length === 0) {
+function fileTreeHtml(treeData, currentRel) {
+  if (!treeData || treeData.files.length === 0) {
     return `<div class="empty-tree">Không tìm thấy file <code>.md</code> nào trong thư mục này.<br><br>Hãy chọn thư mục khác hoặc kéo thả file <code>.md</code> vào đây.</div>`;
   }
-  const tree = buildFileTree(files);
-  const expandTopDefault = files.length <= 40;
-  return renderTreeNode(tree, currentRel, 0, expandTopDefault);
+  const expandTopDefault = treeData.files.length <= 40;
+  return renderTreeNode(treeData.tree, currentRel, 0, expandTopDefault);
 }
 
 function recentDirsHtml(recentDirs) {
@@ -619,10 +680,27 @@ function recentDirsHtml(recentDirs) {
     .join('');
 }
 
-function sidebarHtml(files, currentRel) {
+function formatSyncTime(isoStr) {
+  if (!isoStr) return '';
+  try {
+    return new Date(isoStr).toLocaleString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+    });
+  } catch {
+    return isoStr;
+  }
+}
+
+function sidebarHtml(treeData, currentRel) {
+  const files = treeData.files || [];
   const isDropped = currentDir === DROPPED_DIR;
   const folderTitle = isDropped ? (droppedLabel || 'Tài liệu kéo thả') : (path.basename(currentDir) || currentDir);
   const folderSub = isDropped ? 'Phiên kéo thả tạm thời (.dropped)' : shortenPath(currentDir);
+  const syncLabel = formatSyncTime(treeData.updatedAt);
 
   return `
     <div class="sidebar-header">
@@ -635,6 +713,7 @@ function sidebarHtml(files, currentRel) {
         <div class="ws-label">${isDropped ? '📥 ĐANG XEM (KÉO THẢ)' : '📂 THƯ MỤC ĐANG MỞ'}</div>
         <div class="ws-name">${escapeHtml(folderTitle)}</div>
         <div class="ws-path">${escapeHtml(folderSub)}</div>
+        ${syncLabel ? `<div class="ws-sync-meta" id="sync-meta">⚡ Cache lúc ${escapeHtml(syncLabel)}</div>` : ''}
       </div>
 
       <div class="ws-actions">
@@ -660,21 +739,22 @@ function sidebarHtml(files, currentRel) {
 
     <div class="tree-toolbar">
       <input id="search" placeholder="🔍 Tìm kiếm file .md...">
+      <button type="button" id="btn-sync" class="btn-tree-tool btn-sync" onclick="syncWorkspace()" title="Đồng bộ lại cấu trúc cây thư mục">🔄 Sync</button>
       <button type="button" class="btn-tree-tool" onclick="expandAllFolders()" title="Mở rộng tất cả thư mục">⊞</button>
       <button type="button" class="btn-tree-tool" onclick="collapseAllFolders()" title="Thu gọn tất cả thư mục">⊟</button>
     </div>
     <div class="tree" id="file-tree">
-      ${fileTreeHtml(files, currentRel)}
+      ${fileTreeHtml(treeData, currentRel)}
     </div>
 
     <div class="sidebar-footer">
-      <span id="live-status" class="live-pill" title="Tự động cập nhật khi file thay đổi">🟢 Live</span>
+      <span id="live-status" class="live-pill" title="Theo dõi file đang mở">🟢 Live</span>
       <button type="button" class="btn-shutdown" onclick="shutdownServer()" title="Dừng MD Live Server đang chạy ngầm">🔌 Tắt Server</button>
     </div>
   `;
 }
 
-function welcomeMainHtml(files) {
+function welcomeMainHtml(relFiles) {
   const recentCards = config.recentDirs
     .slice(0, 6)
     .map(d => {
@@ -716,16 +796,13 @@ function welcomeMainHtml(files) {
       }
 
       <div class="welcome-section">
-        <h3>📄 Tài liệu trong thư mục hiện tại (${files.length})</h3>
+        <h3>📄 Tài liệu trong thư mục hiện tại (${relFiles.length})</h3>
         ${
-          files.length > 0
-            ? `<div class="welcome-file-list">${files
+          relFiles.length > 0
+            ? `<div class="welcome-file-list">${relFiles
                 .slice(0, 12)
-                .map(f => {
-                  const rel = path.relative(currentDir, f).replace(/\\/g, '/');
-                  return `<a class="welcome-file-chip" href="/?path=${encodeURIComponent(rel)}">📝 ${escapeHtml(rel)}</a>`;
-                })
-                .join('')}${files.length > 12 ? `<span class="welcome-more">...và ${files.length - 12} file khác ở thanh bên trái</span>` : ''}</div>`
+                .map(rel => `<a class="welcome-file-chip" href="/?path=${encodeURIComponent(rel)}">📝 ${escapeHtml(rel)}</a>`)
+                .join('')}${relFiles.length > 12 ? `<span class="welcome-more">...và ${relFiles.length - 12} file khác ở thanh bên trái</span>` : ''}</div>`
             : `<p style="color:#656d76;font-size:13px;">Thư mục <code>${escapeHtml(shortenPath(currentDir))}</code> hiện chưa có file <code>.md</code> nào.</p>`
         }
       </div>
@@ -745,6 +822,7 @@ function shell(title, sidebarContent, mainContent, currentRel) {
   <link rel="icon" href="/icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon.png">
+  <script src="/mermaid.min.js"></script>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -814,6 +892,11 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .ws-sync-meta {
+      font-size: 10px;
+      color: #1a7f37;
+      margin-top: 3px;
     }
     .ws-actions {
       display: flex;
@@ -951,7 +1034,15 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       align-items: center;
       justify-content: center;
     }
-    .btn-tree-tool:hover { background: #eaeef2; color: #24292f; }
+    .btn-tree-tool:hover:not(:disabled) { background: #eaeef2; color: #24292f; }
+    .btn-tree-tool:disabled { opacity: 0.6; cursor: wait; }
+    .btn-tree-tool.btn-sync {
+      width: auto;
+      padding: 0 8px;
+      font-size: 11px;
+      font-weight: 600;
+      gap: 3px;
+    }
 
     .tree {
       flex: 1;
@@ -1111,6 +1202,47 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       font-family: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, monospace;
     }
     pre code { background: none; padding: 0; }
+    .mermaid-wrap {
+      position: relative;
+      background: #ffffff;
+      border: 1px solid #d0d7de;
+      border-radius: 10px;
+      padding: 20px 16px 16px;
+      margin: 16px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+    .mermaid-wrap svg {
+      max-width: 100%;
+      height: auto;
+    }
+    .mermaid-toggle-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      background: #f6f8fa;
+      color: #57606a;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .mermaid-toggle-btn:hover { background: #eaeef2; color: #24292f; }
+    .mermaid-code-raw {
+      text-align: left;
+      margin-top: 10px;
+    }
+    .mermaid-error {
+      font-size: 12px;
+      color: #cf222e;
+      background: #ffebe9;
+      border: 1px solid #ff818266;
+      border-radius: 6px;
+      padding: 6px 10px;
+      margin-bottom: 6px;
+    }
     table { border-collapse: collapse; width: 100%; margin: 16px 0; }
     th, td { border: 1px solid #d0d7de; padding: 8px 12px; }
     th { background: #f6f8fa; }
@@ -1288,7 +1420,7 @@ function shell(title, sidebarContent, mainContent, currentRel) {
     }
     #chat-panel.open { display: flex; }
     #chat-header {
-      padding: 12px 16px;
+      padding: 10px 12px;
       background: #0f172a;
       color: #fff;
       font-size: 13px;
@@ -1296,8 +1428,142 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
-    #chat-header button { background: transparent; border: none; color: #fff; cursor: pointer; font-size: 16px; }
+    #chat-header button { background: transparent; border: none; color: #fff; cursor: pointer; font-size: 15px; padding: 2px 4px; }
+    #agent-select {
+      flex: 1;
+      min-width: 0;
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    #chat-options-bar {
+      padding: 6px 12px;
+      background: #f1f5f9;
+      border-top: 1px solid #e2e8f0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: #475569;
+    }
+    #chat-options-bar label { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+    #chat-stop-btn {
+      background: #dc2626;
+      color: #fff;
+      border: none;
+      border-radius: 5px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #agent-settings-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      backdrop-filter: blur(2px);
+      z-index: 200;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    #agent-settings-modal.open { display: flex; }
+    .agent-modal-card {
+      background: #fff;
+      border: 1px solid #d0d7de;
+      border-radius: 12px;
+      width: 680px;
+      max-width: 96vw;
+      max-height: 84vh;
+      display: flex;
+      flex-direction: column;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.22);
+      overflow: hidden;
+    }
+    .agent-modal-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid #d0d7de;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .agent-modal-header button { background: none; border: none; font-size: 16px; cursor: pointer; color: #57606a; }
+    .agent-modal-body {
+      display: flex;
+      flex: 1;
+      min-height: 320px;
+      overflow: hidden;
+    }
+    .agent-list-col {
+      width: 220px;
+      border-right: 1px solid #d0d7de;
+      background: #f6f8fa;
+      overflow-y: auto;
+      padding: 8px;
+    }
+    .agent-list-group {
+      font-size: 10px;
+      font-weight: 700;
+      color: #656d76;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      padding: 6px 8px 4px;
+    }
+    .agent-list-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: none;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: #24292f;
+    }
+    .agent-list-item:hover { background: #eaeef2; }
+    .agent-list-item.active { background: #ddf4ff; color: #0969da; font-weight: 600; }
+    .agent-form-col {
+      flex: 1;
+      padding: 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .agent-field label { display: block; font-size: 12px; font-weight: 600; color: #24292f; margin-bottom: 4px; }
+    .agent-field input[type="text"],
+    .agent-field input[type="password"] {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 13px;
+      outline: none;
+    }
+    .agent-field input:focus { border-color: #0969da; }
+    .agent-form-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid #eaeef2;
+    }
     #chat-messages {
       flex: 1;
       overflow-y: auto;
@@ -1526,6 +1792,9 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       try {
         await fetch('/api/shutdown', { method: 'POST' });
       } catch {}
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.appControl) {
+        window.webkit.messageHandlers.appControl.postMessage('quit');
+      }
       document.body.innerHTML = '<div style="margin:auto;text-align:center;font-family:sans-serif;padding:40px;"><h2>🔌 MD Live Server đã tắt</h2><p style="color:#656d76">Bạn có thể đóng tab trình duyệt này hoặc mở lại App bất cứ lúc nào.</p></div>';
     }
 
@@ -1658,7 +1927,33 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       }
     });
 
-    // --- Live Reload (SSE) ---
+    async function syncWorkspace() {
+      const btn = document.getElementById('btn-sync');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Sync...';
+      }
+      showToast('Đang đồng bộ cấu trúc thư mục...', false, 0);
+      try {
+        const res = await fetch('/api/sync', { method: 'POST' });
+        const j = await res.json();
+        if (!j.ok) {
+          showToast(j.error || 'Lỗi đồng bộ', true);
+          return;
+        }
+        showToast('✅ Đã đồng bộ ' + j.filesCount + ' file (.md)', false, 1500);
+        setTimeout(() => window.location.reload(), 350);
+      } catch (e) {
+        showToast('Lỗi đồng bộ: ' + e.message, true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = '🔄 Sync';
+        }
+      }
+    }
+
+    // --- Live Reload (SSE - Single Active File) ---
     function connectLiveReload() {
       const pill = document.getElementById('live-status');
       const es = new EventSource('/api/events');
@@ -1674,14 +1969,9 @@ function shell(title, sidebarContent, mainContent, currentRel) {
               const article = document.getElementById('doc-article');
               if (article && data.html !== undefined) {
                 article.innerHTML = data.html;
+                renderMermaidDiagrams(article);
               }
             }
-          }
-          const filesRes = await fetch('/api/files');
-          if (filesRes.ok) {
-            const files = await filesRes.json();
-            const badge = document.getElementById('file-count-badge');
-            if (badge) badge.textContent = files.length;
           }
         } catch {}
       });
@@ -1691,8 +1981,73 @@ function shell(title, sidebarContent, mainContent, currentRel) {
     }
     connectLiveReload();
 
+    // --- Mermaid Diagram Renderer ---
+    let mermaidInitialized = false;
+    async function renderMermaidDiagrams(container = document) {
+      if (typeof mermaid === 'undefined') return;
+      if (!mermaidInitialized) {
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: 'default',
+          securityLevel: 'loose',
+          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+        });
+        mermaidInitialized = true;
+      }
+
+      const blocks = Array.from(container.querySelectorAll('pre > code.language-mermaid'));
+      for (let i = 0; i < blocks.length; i++) {
+        const codeEl = blocks[i];
+        const preEl = codeEl.parentElement;
+        if (!preEl || preEl.dataset.mermaidDone === '1') continue;
+
+        const source = codeEl.textContent || '';
+        const id = 'mermaid-svg-' + Date.now() + '-' + i;
+        try {
+          const { svg } = await mermaid.render(id, source);
+          const wrap = document.createElement('div');
+          wrap.className = 'mermaid-wrap';
+
+          const svgBox = document.createElement('div');
+          svgBox.className = 'mermaid-svg-box';
+          svgBox.innerHTML = svg;
+
+          const rawPre = preEl.cloneNode(true);
+          rawPre.classList.add('mermaid-code-raw');
+          rawPre.style.display = 'none';
+          rawPre.dataset.mermaidDone = '1';
+
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'mermaid-toggle-btn';
+          toggleBtn.textContent = 'Code';
+          toggleBtn.onclick = () => {
+            const showingCode = rawPre.style.display !== 'none';
+            rawPre.style.display = showingCode ? 'none' : 'block';
+            svgBox.style.display = showingCode ? 'block' : 'none';
+            toggleBtn.textContent = showingCode ? 'Code' : 'Sơ đồ';
+          };
+
+          wrap.appendChild(toggleBtn);
+          wrap.appendChild(svgBox);
+          wrap.appendChild(rawPre);
+          preEl.replaceWith(wrap);
+        } catch (err) {
+          preEl.dataset.mermaidDone = '1';
+          const errNote = document.createElement('div');
+          errNote.className = 'mermaid-error';
+          errNote.textContent = '⚠️ Không thể vẽ sơ đồ Mermaid: ' + (err?.message || 'Lỗi cú pháp');
+          preEl.parentNode.insertBefore(errNote, preEl);
+        }
+      }
+    }
+
+    renderMermaidDiagrams(document.getElementById('doc-article') || document);
+
     // --- Highlight-to-Note & AI Agent ---
     document.addEventListener('mouseup', (e) => {
+      if (document.getElementById('agent-settings-modal')?.classList.contains('open')) return;
+      if (!e.target.closest('#doc-article')) return;
       if (e.target.closest('#note-popup, #chat-panel, #sidebar, input, textarea, button')) return;
       const sel = window.getSelection().toString().trim();
       if (sel.length > 3) {
@@ -1712,26 +2067,377 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       document.getElementById('note-text').value = '';
     }
 
-    async function sendToAgent() {
-      const note = document.getElementById('note-text').value.trim();
-      if (!note && !selectedText) return;
-      const filePath = new URLSearchParams(location.search).get('path') || '';
-      const userText = (selectedText ? ('> ' + selectedText + '\\n\\n') : '') + note;
+    let agentsState = { activeProviderId: 'agy', providers: [] };
+    let editingProviderId = null;
+    let creatingGroup = null;
+    let activeAbortController = null;
+
+    async function loadAgents() {
+      if (!document.getElementById('agent-select')) return;
+      try {
+        const res = await fetch('/api/agents');
+        if (res.ok) {
+          agentsState = await res.json();
+          renderAgentSelect();
+        }
+      } catch {}
+    }
+
+    function renderAgentSelect() {
+      const sel = document.getElementById('agent-select');
+      if (!sel) return;
+      sel.innerHTML = '';
+
+      const enabled = (agentsState.providers || []).filter(p => p.enabled);
+      const cliList = enabled.filter(p => p.group === 'agent');
+      const apiList = enabled.filter(p => p.group === 'provider');
+
+      const addGroup = (label, list) => {
+        if (!list.length) return;
+        const grp = document.createElement('optgroup');
+        grp.label = label;
+        for (const p of list) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          let status = '';
+          if (p.type === 'cli') {
+            status = p.available ? '🟢 ' : '⚪ ';
+          } else {
+            status = (!p.requiresKey || p.hasApiKey) ? '⚡ ' : '🔑 ';
+          }
+          opt.textContent = status + p.name + (p.model ? ' (' + p.model + ')' : '');
+          if (p.id === agentsState.activeProviderId) opt.selected = true;
+          grp.appendChild(opt);
+        }
+        sel.appendChild(grp);
+      };
+
+      addGroup('🤖 Agents (CLI)', cliList);
+      addGroup('⚡ Providers (API / Local)', apiList);
+    }
+
+    async function onAgentChange() {
+      const sel = document.getElementById('agent-select');
+      if (!sel) return;
+      agentsState.activeProviderId = sel.value;
+      try {
+        await fetch('/api/agents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ activeProviderId: sel.value })
+        });
+      } catch {}
+    }
+
+    async function openAgentSettings() {
+      const modal = document.getElementById('agent-settings-modal');
+      if (!modal) return;
       closePopup();
-      openChat();
-      addMsg('user', userText);
-      const agentEl = addMsg('agent', '⏳ Agent đang xử lý...');
+      window.getSelection()?.removeAllRanges();
+      if (!agentsState.providers.length) {
+        await loadAgents();
+      }
+      creatingGroup = null;
+      editingProviderId = agentsState.activeProviderId || agentsState.providers[0]?.id || null;
+      renderAgentSettingsModal();
+      modal.classList.add('open');
+    }
+
+    function closeAgentSettings() {
+      creatingGroup = null;
+      const modal = document.getElementById('agent-settings-modal');
+      if (modal) modal.classList.remove('open');
+    }
+
+    function startNewProvider(group) {
+      creatingGroup = group;
+      editingProviderId = null;
+      renderAgentSettingsModal();
+    }
+
+    function renderAgentSettingsModal() {
+      const listEl = document.getElementById('agent-settings-list');
+      const formEl = document.getElementById('agent-settings-form');
+      if (!listEl || !formEl) return;
+
+      const renderGroup = (title, groupKey, items) => {
+        let html =
+          '<div class="agent-list-group" style="display:flex;align-items:center;justify-content:space-between;">' +
+            '<span>' + title + '</span>' +
+            '<button type="button" data-group="' + groupKey + '" onclick="startNewProvider(this.dataset.group)" style="background:none;border:none;color:#0969da;font-size:11px;font-weight:600;cursor:pointer;padding:0 4px;">+ Thêm</button>' +
+          '</div>';
+        html += items.map(p => {
+          const isAct = !creatingGroup && p.id === editingProviderId ? ' active' : '';
+          const dot = p.type === 'cli' ? (p.available ? '🟢' : '⚪') : ((!p.requiresKey || p.hasApiKey) ? '⚡' : '🔑');
+          return '<button type="button" class="agent-list-item' + isAct + '" data-id="' + p.id + '" onclick="creatingGroup=null;editingProviderId=this.dataset.id;renderAgentSettingsModal()"><span>' + p.name + '</span><span>' + dot + '</span></button>';
+        }).join('');
+        return html;
+      };
+
+      const cliList = agentsState.providers.filter(p => p.group === 'agent');
+      const apiList = agentsState.providers.filter(p => p.group === 'provider');
+      listEl.innerHTML = renderGroup('🤖 Agents (CLI)', 'agent', cliList) + renderGroup('⚡ Providers (API)', 'provider', apiList);
+
+      if (creatingGroup) {
+        const isApi = creatingGroup === 'provider';
+        let newHtml =
+          '<div style="font-size:15px;font-weight:700;">' + (isApi ? '➕ Thêm Provider API mới' : '➕ Thêm Agent CLI mới') + '</div>' +
+          '<div class="agent-field">' +
+            '<label>Tên hiển thị</label>' +
+            '<input type="text" id="new-name" placeholder="' + (isApi ? 'vd: DeepSeek, Groq, LM Studio...' : 'vd: Pi Agent, Aider, Goose...') + '">' +
+          '</div>';
+        if (isApi) {
+          newHtml +=
+            '<div class="agent-field">' +
+              '<label>Base URL (OpenAI-compatible)</label>' +
+              '<input type="text" id="new-baseurl" value="http://localhost:1234/v1" placeholder="https://api.deepseek.com/v1">' +
+            '</div>' +
+            '<div class="agent-field">' +
+              '<label>Model</label>' +
+              '<input type="text" id="new-model" placeholder="vd: deepseek-chat, qwen2.5-coder">' +
+            '</div>' +
+            '<div class="agent-field">' +
+              '<label>API Key (tùy chọn với Local LLM)</label>' +
+              '<input type="password" id="new-apikey" placeholder="Nhập API Key...">' +
+            '</div>';
+        } else {
+          newHtml +=
+            '<div class="agent-field">' +
+              '<label>Lệnh CLI (Command)</label>' +
+              '<input type="text" id="new-command" placeholder="vd: pi -p hoặc aider --message">' +
+            '</div>' +
+            '<div class="agent-field">' +
+              '<label>Model (tùy chọn)</label>' +
+              '<input type="text" id="new-cli-model" placeholder="vd: anthropic/claude-sonnet-4">' +
+            '</div>';
+        }
+        newHtml +=
+          '<div class="agent-form-actions">' +
+            '<button type="button" class="btn-ws" onclick="creatingGroup=null;editingProviderId=agentsState.activeProviderId;renderAgentSettingsModal()">Hủy</button>' +
+            '<button type="button" class="btn-ws btn-primary" onclick="createNewProvider()">💾 Tạo &amp; Chọn</button>' +
+          '</div>';
+        formEl.innerHTML = newHtml;
+        return;
+      }
+
+      const p = agentsState.providers.find(x => x.id === editingProviderId);
+      if (!p) return;
+
+      let fieldsHtml =
+        '<div style="display:flex;align-items:center;justify-content:space-between;">' +
+          '<strong style="font-size:15px;">' + p.name + '</strong>' +
+          '<label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;">' +
+            '<input type="checkbox" id="cfg-enabled" ' + (p.enabled ? 'checked' : '') + '> Bật trong danh sách' +
+          '</label>' +
+        '</div>';
+
+      if (p.custom) {
+        fieldsHtml +=
+          '<div class="agent-field">' +
+            '<label>Tên hiển thị</label>' +
+            '<input type="text" id="cfg-name" value="' + (p.name || '').replace(/"/g, '&quot;') + '">' +
+          '</div>';
+      }
+
+      if (p.type === 'cli') {
+        fieldsHtml +=
+          '<div class="agent-field">' +
+            '<label>Lệnh CLI (Command)</label>' +
+            '<input type="text" id="cfg-command" value="' + (p.command || '').replace(/"/g, '&quot;') + '" placeholder="vd: claude -p hoặc agy --continue --print">' +
+          '</div>' +
+          '<div class="agent-field">' +
+            '<label>Model (tùy chọn — tự gắn cờ ' + (p.modelFlag || '--model') + ')</label>' +
+            '<input type="text" id="cfg-cli-model" value="' + (p.model || '').replace(/"/g, '&quot;') + '" placeholder="Để trống nếu dùng model mặc định của CLI">' +
+          '</div>' +
+          '<div style="font-size:12px;color:#57606a;">Trạng thái trên máy: ' + (p.available ? '🟢 Đã cài đặt' : '⚪ Chưa tìm thấy lệnh trong PATH') + '</div>';
+      } else {
+        fieldsHtml +=
+          '<div class="agent-field">' +
+            '<label>Base URL (OpenAI-compatible)</label>' +
+            '<input type="text" id="cfg-baseurl" value="' + (p.baseUrl || '').replace(/"/g, '&quot;') + '" placeholder="https://api.openai.com/v1">' +
+          '</div>' +
+          '<div class="agent-field">' +
+            '<label>Model</label>' +
+            '<input type="text" id="cfg-model" value="' + (p.model || '').replace(/"/g, '&quot;') + '" placeholder="vd: gemini-2.5-flash, gpt-4o-mini, llama3.2">' +
+          '</div>' +
+          '<div class="agent-field">' +
+            '<label>API Key ' + (p.hasApiKey ? '<span style="color:#1a7f37;font-weight:500">(Đã lưu key — để trống nếu giữ nguyên)</span>' : '') + '</label>' +
+            '<input type="password" id="cfg-apikey" value="" placeholder="' + (p.hasApiKey ? '••••••••••••' : (p.requiresKey ? 'Nhập API Key...' : 'Không bắt buộc với Local LLM')) + '">' +
+          '</div>';
+      }
+
+      fieldsHtml +=
+        '<div id="cfg-test-result" style="font-size:12px;min-height:18px;"></div>' +
+        '<div class="agent-form-actions">' +
+          (p.custom ? '<button type="button" class="btn-ws" data-id="' + p.id + '" onclick="deleteAgentItem(this.dataset.id)" style="color:#cf222e;margin-right:auto;">🗑 Xóa</button>' : '') +
+          '<button type="button" class="btn-ws" onclick="testAgentConnection()">🧪 Test kết nối</button>' +
+          '<button type="button" class="btn-ws btn-primary" onclick="saveAgentSettings()">💾 Lưu &amp; Chọn</button>' +
+        '</div>';
+      formEl.innerHTML = fieldsHtml;
+    }
+
+    async function createNewProvider() {
+      const isApi = creatingGroup === 'provider';
+      const name = document.getElementById('new-name')?.value.trim();
+      if (!name) {
+        showToast('Vui lòng nhập tên hiển thị', true);
+        return;
+      }
+      const payload = isApi
+        ? {
+            group: 'provider',
+            type: 'openai',
+            name,
+            baseUrl: document.getElementById('new-baseurl')?.value.trim() || '',
+            model: document.getElementById('new-model')?.value.trim() || '',
+            apiKey: document.getElementById('new-apikey')?.value.trim() || '',
+          }
+        : {
+            group: 'agent',
+            type: 'cli',
+            name,
+            command: document.getElementById('new-command')?.value.trim() || '',
+            model: document.getElementById('new-cli-model')?.value.trim() || '',
+          };
+
+      try {
+        const res = await fetch('/api/agents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ create: true, provider: payload })
+        });
+        const j = await res.json();
+        if (!j.ok) {
+          showToast(j.error || 'Không thể tạo mới', true);
+          return;
+        }
+        creatingGroup = null;
+        agentsState = j.agents;
+        editingProviderId = j.createdId;
+        renderAgentSelect();
+        renderAgentSettingsModal();
+        showToast('✅ Đã thêm ' + name);
+      } catch (e) {
+        showToast('Lỗi tạo mới: ' + e.message, true);
+      }
+    }
+
+    async function deleteAgentItem(id) {
+      if (!confirm('Xóa mục này khỏi danh sách?')) return;
+      try {
+        const res = await fetch('/api/agents', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id })
+        });
+        const j = await res.json();
+        if (!j.ok) {
+          showToast(j.error || 'Không thể xóa', true);
+          return;
+        }
+        agentsState = j.agents;
+        editingProviderId = agentsState.activeProviderId;
+        renderAgentSelect();
+        renderAgentSettingsModal();
+        showToast('🗑 Đã xóa');
+      } catch (e) {
+        showToast('Lỗi xóa: ' + e.message, true);
+      }
+    }
+
+    function collectEditedProvider() {
+      const p = agentsState.providers.find(x => x.id === editingProviderId);
+      if (!p) return null;
+      const updated = { id: p.id, enabled: document.getElementById('cfg-enabled')?.checked ?? true };
+      const nameEl = document.getElementById('cfg-name');
+      if (nameEl && nameEl.value.trim()) updated.name = nameEl.value.trim();
+      if (p.type === 'cli') {
+        updated.command = document.getElementById('cfg-command')?.value.trim() || '';
+        updated.model = document.getElementById('cfg-cli-model')?.value.trim() || '';
+      } else {
+        updated.baseUrl = document.getElementById('cfg-baseurl')?.value.trim() || '';
+        updated.model = document.getElementById('cfg-model')?.value.trim() || '';
+        const keyVal = document.getElementById('cfg-apikey')?.value.trim();
+        if (keyVal) updated.apiKey = keyVal;
+      }
+      return updated;
+    }
+
+    async function saveAgentSettings() {
+      const updated = collectEditedProvider();
+      if (!updated) return;
+      try {
+        const res = await fetch('/api/agents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            activeProviderId: updated.enabled ? updated.id : agentsState.activeProviderId,
+            provider: updated
+          })
+        });
+        const j = await res.json();
+        if (!j.ok) {
+          showToast(j.error || 'Lỗi lưu cấu hình', true);
+          return;
+        }
+        agentsState = j.agents;
+        renderAgentSelect();
+        renderAgentSettingsModal();
+        showToast('✅ Đã lưu cấu hình ' + updated.id);
+      } catch (e) {
+        showToast('Lỗi lưu: ' + e.message, true);
+      }
+    }
+
+    async function testAgentConnection() {
+      const updated = collectEditedProvider();
+      if (!updated) return;
+      const out = document.getElementById('cfg-test-result');
+      if (out) { out.style.color = '#57606a'; out.textContent = '⏳ Đang kiểm tra kết nối...'; }
+      try {
+        const res = await fetch('/api/agents/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: updated })
+        });
+        const j = await res.json();
+        if (out) {
+          out.style.color = j.ok ? '#1a7f37' : '#cf222e';
+          out.textContent = j.ok ? ('✅ Thành công: ' + (j.reply || 'OK')) : ('❌ Lỗi: ' + j.error);
+        }
+      } catch (e) {
+        if (out) { out.style.color = '#cf222e'; out.textContent = '❌ ' + e.message; }
+      }
+    }
+
+    function stopAgentStream() {
+      if (activeAbortController) {
+        activeAbortController.abort();
+        activeAbortController = null;
+      }
+    }
+
+    async function streamNoteToAgent({ selection, note, agentEl }) {
+      const filePath = new URLSearchParams(location.search).get('path') || '';
+      const providerId = document.getElementById('agent-select')?.value || agentsState.activeProviderId;
+      const includeFileContext = Boolean(document.getElementById('include-file-ctx')?.checked);
+      const stopBtn = document.getElementById('chat-stop-btn');
+
+      stopAgentStream();
+      activeAbortController = new AbortController();
+      if (stopBtn) stopBtn.style.display = 'inline-block';
 
       try {
         const res = await fetch('/api/note', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: filePath, selection: selectedText, note })
+          body: JSON.stringify({ path: filePath, selection, note, providerId, includeFileContext }),
+          signal: activeAbortController.signal
         });
 
         if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
           const j = await res.json().catch(() => ({}));
-          agentEl.textContent = j.message || 'Đã gửi note thành công!';
+          agentEl.textContent = j.message || j.error || 'Đã gửi note thành công!';
           return;
         }
 
@@ -1753,20 +2459,41 @@ function shell(title, sidebarContent, mainContent, currentRel) {
                 const j = JSON.parse(chunk.slice(6));
                 if (j.chunk) {
                   full += j.chunk;
-                  agentEl.textContent = full.slice(-6000);
+                  agentEl.textContent = full.slice(-12000);
                   agentEl.scrollIntoView({ behavior: 'smooth' });
                 }
-                if (j.done) {
-                  if (!full) agentEl.textContent = '✅ Đã lưu note vào file.';
+                if (j.done && !full) {
+                  agentEl.textContent = '✅ Đã hoàn tất & lưu ghi chú.';
                 }
-                if (j.error) agentEl.textContent = '❌ Lỗi Agent: ' + j.error;
+                if (j.error) {
+                  agentEl.textContent = '❌ Lỗi: ' + j.error;
+                }
               } catch {}
             }
           }
         }
       } catch (e) {
-        agentEl.textContent = '❌ Lỗi kết nối: ' + e.message;
+        if (e.name === 'AbortError') {
+          agentEl.textContent += '\\n\\n[⏹ Đã dừng]';
+        } else {
+          agentEl.textContent = '❌ Lỗi kết nối: ' + e.message;
+        }
+      } finally {
+        activeAbortController = null;
+        if (stopBtn) stopBtn.style.display = 'none';
       }
+    }
+
+    async function sendToAgent() {
+      const note = document.getElementById('note-text').value.trim();
+      if (!note && !selectedText) return;
+      const userText = (selectedText ? ('> ' + selectedText + '\\n\\n') : '') + note;
+      const selSnap = selectedText;
+      closePopup();
+      openChat();
+      addMsg('user', userText);
+      const agentEl = addMsg('agent', '⏳ Đang xử lý...');
+      await streamNoteToAgent({ selection: selSnap, note, agentEl });
     }
 
     async function sendChatInput() {
@@ -1776,47 +2503,10 @@ function shell(title, sidebarContent, mainContent, currentRel) {
       el.value = '';
       addMsg('user', text);
       const agentEl = addMsg('agent', '⏳ ...');
-      const filePath = new URLSearchParams(location.search).get('path') || '';
-
-      try {
-        const res = await fetch('/api/note', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: filePath, selection: '', note: text })
-        });
-        if (!res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
-          const j = await res.json().catch(() => ({}));
-          agentEl.textContent = j.message || 'Đã lưu ghi chú!';
-          return;
-        }
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '', full = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          let idx;
-          while ((idx = buf.indexOf('\\n\\n')) !== -1) {
-            const chunk = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            if (chunk.startsWith('data: ')) {
-              try {
-                const j = JSON.parse(chunk.slice(6));
-                if (j.chunk) {
-                  full += j.chunk;
-                  agentEl.textContent = full.slice(-6000);
-                  agentEl.scrollIntoView({ behavior: 'smooth' });
-                }
-                if (j.error) agentEl.textContent = '❌ ' + j.error;
-              } catch {}
-            }
-          }
-        }
-      } catch (e) {
-        agentEl.textContent = '❌ Lỗi: ' + e.message;
-      }
+      await streamNoteToAgent({ selection: '', note: text, agentEl });
     }
+
+    document.addEventListener('DOMContentLoaded', loadAgents);
 
     // --- Hierarchical Folder Tree State & Search ---
     const TREE_STORAGE_KEY = 'mdLiveOpenFolders:' + ${JSON.stringify(currentDir)};
@@ -1912,7 +2602,10 @@ function shell(title, sidebarContent, mainContent, currentRel) {
     });
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closePopup();
+      if (e.key === 'Escape') {
+        closePopup();
+        closeAgentSettings();
+      }
     });
   </script>
 
@@ -1920,15 +2613,38 @@ function shell(title, sidebarContent, mainContent, currentRel) {
   <button id="chat-fab" onclick="toggleChat()" title="Mở chat với Agent">💬</button>
   <div id="chat-panel">
     <div id="chat-header">
-      <span>AI Agent Assistant</span>
-      <button onclick="closeChat()">✕</button>
+      <select id="agent-select" onchange="onAgentChange()" title="Chọn AI Agent hoặc Provider"></select>
+      <button id="btn-agent-settings" onclick="openAgentSettings()" title="Cài đặt Agents &amp; Providers">⚙️</button>
+      <button onclick="closeChat()" title="Đóng">✕</button>
     </div>
     <div id="chat-messages">
-      <div class="msg system">💡 Bôi đen đoạn văn bản bất kỳ để tạo ghi chú và chuyển trực tiếp cho AI Agent xử lý.</div>
+      <div class="msg system">💡 Bôi đen đoạn văn bản bất kỳ để tạo ghi chú, hoặc chọn Agent/Provider ở trên để hỏi đáp trực tiếp.</div>
+    </div>
+    <div id="chat-options-bar">
+      <label title="Đính kèm nội dung file Markdown đang mở làm ngữ cảnh">
+        <input type="checkbox" id="include-file-ctx">
+        <span>📄 Gửi kèm file đang mở</span>
+      </label>
+      <button type="button" id="chat-stop-btn" onclick="stopAgentStream()" style="display:none;">⏹ Dừng</button>
     </div>
     <div id="chat-input">
-      <textarea id="chat-input-text" placeholder="Nhập câu hỏi hoặc yêu cầu cho AI Agent..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChatInput();}"></textarea>
+      <textarea id="chat-input-text" placeholder="Nhập câu hỏi hoặc yêu cầu cho AI..." onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChatInput();}"></textarea>
       <button onclick="sendChatInput()">Gửi</button>
+    </div>
+  </div>
+
+  <div id="agent-settings-modal" onclick="if(event.target===this)closeAgentSettings()">
+    <div class="agent-modal-card">
+      <div class="agent-modal-header">
+        <span>⚙️ Cài đặt AI Agents &amp; Providers</span>
+        <button type="button" onclick="closeAgentSettings()">✕</button>
+      </div>
+      <div class="agent-modal-body">
+        <div class="agent-list-col" id="agent-settings-list"></div>
+        <div class="agent-form-col" id="agent-settings-form">
+          <div style="color:#656d76;font-size:13px;">Chọn một Agent hoặc Provider bên trái để cấu hình.</div>
+        </div>
+      </div>
     </div>
   </div>
   ` : ''}
@@ -1948,6 +2664,7 @@ function shell(title, sidebarContent, mainContent, currentRel) {
 
 // --- 9. HTTP Server ---
 const ICON_PATH = path.join(APP_ROOT, 'icon.png');
+const MERMAID_JS_PATH = path.join(APP_ROOT, 'node_modules', 'mermaid', 'dist', 'mermaid.min.js');
 const MANIFEST_JSON = JSON.stringify({
   id: '/',
   name: 'MD Live Server',
@@ -1980,16 +2697,28 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/mermaid.min.js' && req.method === 'GET') {
+    if (fs.existsSync(MERMAID_JS_PATH)) {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
+      fs.createReadStream(MERMAID_JS_PATH).pipe(res);
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+    return;
+  }
+
   // API: Workspace metadata
   if (url.pathname === '/api/workspace' && req.method === 'GET') {
-    const files = walk(currentDir);
+    const treeData = getWorkspaceTreeData(currentDir, { forceSync: false });
     sendJson(res, 200, {
       app: 'md-live-server',
       currentDir,
       isDroppedWorkspace: currentDir === DROPPED_DIR,
       droppedLabel: currentDir === DROPPED_DIR ? droppedLabel : null,
       recentDirs: config.recentDirs,
-      filesCount: files.length,
+      filesCount: treeData.files.length,
+      updatedAt: treeData.updatedAt,
       port: activePort,
       host: HOST,
       agentEnabled: AGENT_ENABLED,
@@ -2049,6 +2778,11 @@ const server = http.createServer(async (req, res) => {
       const target = body.path;
       config.recentDirs = config.recentDirs.filter(d => d !== target);
       saveConfig(config);
+      if (target && treeDiskCache[target]) {
+        delete treeDiskCache[target];
+        saveTreeCache();
+      }
+      if (target) inMemoryTreeCache.delete(target);
       sendJson(res, 200, { ok: true, recentDirs: config.recentDirs });
     } catch (err) {
       sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
@@ -2141,6 +2875,12 @@ const server = http.createServer(async (req, res) => {
         savedPaths.push(entry.rel);
       }
 
+      inMemoryTreeCache.set(DROPPED_DIR, {
+        updatedAt: new Date().toISOString(),
+        files: savedPaths,
+        tree: buildFileTree(savedPaths),
+      });
+
       setWorkspaceDir(DROPPED_DIR, {
         saveRecent: false,
         label: typeof body.label === 'string' && body.label.trim() ? body.label.trim() : null,
@@ -2202,10 +2942,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // API: List files
+  // API: Manual tree sync (re-scan disk and update .md-tree-cache.json)
+  if (url.pathname === '/api/sync' && req.method === 'POST') {
+    const treeData = getWorkspaceTreeData(currentDir, { forceSync: true });
+    console.log(`[sync] Indexed ${treeData.files.length} markdown files in ${currentDir}`);
+    sendJson(res, 200, {
+      ok: true,
+      filesCount: treeData.files.length,
+      updatedAt: treeData.updatedAt,
+    });
+    return;
+  }
+
+  // API: List files (from cache)
   if (url.pathname === '/api/files') {
-    const files = walk(currentDir).map(f => path.relative(currentDir, f).replace(/\\/g, '/'));
-    sendJson(res, 200, files);
+    const treeData = getWorkspaceTreeData(currentDir, { forceSync: false });
+    sendJson(res, 200, treeData.files);
     return;
   }
 
@@ -2217,17 +2969,196 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: 'File not found' });
       return;
     }
+    watchActiveFile(abs);
     const md = fs.readFileSync(abs, 'utf8');
     const html = marked.parse(md);
     sendJson(res, 200, { rel, html, md });
     return;
   }
 
-  // API: Note -> Agent integration
+  // API: List / Update / Test AI Agents & Providers
+  if (url.pathname === '/api/agents' && req.method === 'GET') {
+    sendJson(res, 200, sanitizeAgentsForClient(config.agents));
+    return;
+  }
+
+  if (url.pathname === '/api/agents' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const agentsCfg = config.agents || mergeAgentConfig(null, AGENT_COMMAND);
+      let createdId = null;
+
+      if (body.create === true && body.provider && typeof body.provider === 'object') {
+        const p = body.provider;
+        const isApi = p.group === 'provider' || p.type === 'openai';
+        const name = typeof p.name === 'string' && p.name.trim() ? p.name.trim() : (isApi ? 'Custom Provider' : 'Custom CLI');
+        createdId = (isApi ? 'custom-api-' : 'custom-cli-') + Date.now().toString(36);
+        const newEntry = isApi
+          ? {
+              id: createdId,
+              name,
+              group: 'provider',
+              type: 'openai',
+              baseUrl: typeof p.baseUrl === 'string' ? p.baseUrl.trim() : '',
+              model: typeof p.model === 'string' ? p.model.trim() : '',
+              apiKey: typeof p.apiKey === 'string' ? p.apiKey.trim() : '',
+              requiresKey: false,
+              enabled: true,
+              custom: true,
+            }
+          : {
+              id: createdId,
+              name,
+              group: 'agent',
+              type: 'cli',
+              command: typeof p.command === 'string' ? p.command.trim() : '',
+              model: typeof p.model === 'string' ? p.model.trim() : '',
+              modelFlag: '-m',
+              enabled: true,
+              custom: true,
+            };
+        agentsCfg.providers.push(newEntry);
+        agentsCfg.activeProviderId = createdId;
+      } else {
+        if (typeof body.activeProviderId === 'string') {
+          if (agentsCfg.providers.some(p => p.id === body.activeProviderId)) {
+            agentsCfg.activeProviderId = body.activeProviderId;
+          }
+        }
+
+        if (body.provider && typeof body.provider === 'object' && body.provider.id) {
+          const idx = agentsCfg.providers.findIndex(p => p.id === body.provider.id);
+          if (idx !== -1) {
+            const cur = agentsCfg.providers[idx];
+            agentsCfg.providers[idx] = {
+              ...cur,
+              ...(typeof body.provider.name === 'string' && body.provider.name.trim()
+                ? { name: body.provider.name.trim() }
+                : {}),
+              ...(typeof body.provider.enabled === 'boolean' ? { enabled: body.provider.enabled } : {}),
+              ...(cur.type === 'cli' && typeof body.provider.command === 'string'
+                ? { command: body.provider.command }
+                : {}),
+              ...(cur.type === 'cli' && typeof body.provider.model === 'string'
+                ? { model: body.provider.model }
+                : {}),
+              ...(cur.type === 'openai' && typeof body.provider.baseUrl === 'string'
+                ? { baseUrl: body.provider.baseUrl }
+                : {}),
+              ...(cur.type === 'openai' && typeof body.provider.model === 'string'
+                ? { model: body.provider.model }
+                : {}),
+              ...(cur.type === 'openai' && typeof body.provider.apiKey === 'string' && body.provider.apiKey.trim()
+                ? { apiKey: body.provider.apiKey.trim() }
+                : {}),
+            };
+          }
+        }
+      }
+
+      config.agents = agentsCfg;
+      saveConfig(config);
+      sendJson(res, 200, { ok: true, createdId, agents: sanitizeAgentsForClient(config.agents) });
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/agents' && req.method === 'DELETE') {
+    try {
+      const body = await readJsonBody(req);
+      const targetId = body.id;
+      const agentsCfg = config.agents || mergeAgentConfig(null, AGENT_COMMAND);
+      const target = agentsCfg.providers.find(p => p.id === targetId);
+      if (!target || !target.custom) {
+        sendJson(res, 400, { ok: false, error: 'Chỉ có thể xóa các mục do bạn tự thêm.' });
+        return;
+      }
+      agentsCfg.providers = agentsCfg.providers.filter(p => p.id !== targetId);
+      if (agentsCfg.activeProviderId === targetId) {
+        agentsCfg.activeProviderId = 'agy';
+      }
+      config.agents = agentsCfg;
+      saveConfig(config);
+      sendJson(res, 200, { ok: true, agents: sanitizeAgentsForClient(config.agents) });
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  if (url.pathname === '/api/agents/test' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const input = body.provider || {};
+      const agentsCfg = config.agents || mergeAgentConfig(null, AGENT_COMMAND);
+      const saved = agentsCfg.providers.find(p => p.id === input.id);
+      if (!saved) {
+        sendJson(res, 404, { ok: false, error: 'Provider không tồn tại.' });
+        return;
+      }
+
+      const mergedProvider = {
+        ...saved,
+        ...(saved.type === 'cli' && typeof input.command === 'string' ? { command: input.command } : {}),
+        ...(saved.type === 'cli' && typeof input.model === 'string' ? { model: input.model } : {}),
+        ...(saved.type === 'openai' && typeof input.baseUrl === 'string' ? { baseUrl: input.baseUrl } : {}),
+        ...(saved.type === 'openai' && typeof input.model === 'string' ? { model: input.model } : {}),
+        ...(saved.type === 'openai' && typeof input.apiKey === 'string' && input.apiKey.trim()
+          ? { apiKey: input.apiKey.trim() }
+          : {}),
+      };
+
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 15000);
+      let reply = '';
+      let responded = false;
+
+      await streamAgentResponse({
+        provider: mergedProvider,
+        prompt: 'Reply with OK',
+        cwd: currentDir,
+        signal: ac.signal,
+        onChunk: chunk => {
+          reply += chunk;
+        },
+        onDone: code => {
+          clearTimeout(timer);
+          if (responded) return;
+          responded = true;
+          if (code !== 0 && !reply.trim()) {
+            sendJson(res, 200, { ok: false, error: `Exit code ${code}` });
+          } else {
+            sendJson(res, 200, { ok: true, reply: reply.trim().slice(0, 120) || 'OK' });
+          }
+        },
+        onError: err => {
+          clearTimeout(timer);
+          if (responded) return;
+          responded = true;
+          sendJson(res, 200, { ok: false, error: err.message });
+        },
+      });
+    } catch (err) {
+      sendJson(res, err.statusCode || 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  // API: Note -> Multi-Agent / Provider integration
   if (url.pathname === '/api/note' && req.method === 'POST') {
     try {
-      const { path: rel, selection, note } = await readJsonBody(req);
-      const prompt = `[WEB NOTE] File: ${rel || '(no file)'}\nSelection:\n> ${selection || '(empty)'}\nNote:\n${note || '(empty)'}`;
+      const { path: rel, selection, note, providerId, includeFileContext } = await readJsonBody(req);
+      let prompt = `[WEB NOTE] File: ${rel || '(no file)'}\nSelection:\n> ${selection || '(empty)'}\nNote:\n${note || '(empty)'}`;
+
+      if (includeFileContext && rel) {
+        const abs = safePath(rel);
+        if (abs && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const rawMd = fs.readFileSync(abs, 'utf8').slice(0, 24000);
+          prompt += `\n\n--- FULL FILE CONTEXT (${rel}) ---\n${rawMd}`;
+        }
+      }
 
       // 1) Save note to disk
       const notesDir = getNotesDir();
@@ -2240,58 +3171,57 @@ const server = http.createServer(async (req, res) => {
       );
       console.log(`[note] Created note: ${path.relative(currentDir, noteFile)}`);
 
-      // 2) Trigger Agent if enabled
+      // 2) Trigger selected Agent / Provider if enabled
       const useAgent = AGENT_ENABLED && url.searchParams.get('agent') !== '0';
       if (!useAgent) {
         sendJson(res, 200, { ok: true, message: `Đã lưu note vào: ${noteFile}` });
         return;
       }
 
-      // SSE Streaming response
+      const agentsCfg = config.agents || mergeAgentConfig(null, AGENT_COMMAND);
+      const targetId = providerId || agentsCfg.activeProviderId || 'agy';
+      const provider = agentsCfg.providers.find(p => p.id === targetId) || agentsCfg.providers[0];
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
 
-      const [cmd, ...cmdArgs] = AGENT_COMMAND.trim().split(/\s+/);
-      const finalArgs = [...cmdArgs, prompt];
-      console.log(`[agent] Executing: ${cmd} ${cmdArgs.join(' ')} "<prompt: ${prompt.length} chars>"`);
+      const ac = new AbortController();
+      req.on('close', () => ac.abort());
 
-      const child = spawn(cmd, finalArgs, {
-        cwd: currentDir,
-        env: process.env,
-        shell: false,
-      });
-
+      console.log(`[agent] Provider: ${provider?.id} (${provider?.type})`);
       let fullOutput = '';
-      child.stdout.on('data', d => {
-        const chunk = d.toString();
-        fullOutput += chunk;
-        res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
-      });
 
-      child.stderr.on('data', d => {
-        const chunk = d.toString();
-        res.write(`data: ${JSON.stringify({ chunk, stderr: true })}\n\n`);
-      });
-
-      child.on('close', code => {
-        try {
-          fs.appendFileSync(noteFile, `\n---\n## Agent Response (Exit Code: ${code})\n\n${fullOutput}\n`);
-        } catch {}
-        try {
-          res.write(`data: ${JSON.stringify({ done: true, code, file: noteFile })}\n\n`);
-          res.end();
-        } catch {}
-      });
-
-      child.on('error', err => {
-        console.error(`[agent error] ${err.message}`);
-        try {
-          res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
-          res.end();
-        } catch {}
+      await streamAgentResponse({
+        provider,
+        prompt,
+        systemPrompt: 'Bạn là trợ lý AI tích hợp trong MD Live Server. Hãy trả lời rõ ràng, ngắn gọn bằng tiếng Việt (hoặc theo ngôn ngữ người dùng).',
+        cwd: currentDir,
+        signal: ac.signal,
+        onChunk: (chunk, stderr) => {
+          if (!stderr) fullOutput += chunk;
+          try {
+            res.write(`data: ${JSON.stringify({ chunk, stderr: Boolean(stderr) })}\n\n`);
+          } catch {}
+        },
+        onDone: code => {
+          try {
+            fs.appendFileSync(noteFile, `\n---\n## Agent Response (${provider?.name || targetId}, Exit Code: ${code})\n\n${fullOutput}\n`);
+          } catch {}
+          try {
+            res.write(`data: ${JSON.stringify({ done: true, code, file: noteFile })}\n\n`);
+            res.end();
+          } catch {}
+        },
+        onError: err => {
+          console.error(`[agent error] ${err.message}`);
+          try {
+            res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+            res.end();
+          } catch {}
+        },
       });
     } catch (e) {
       sendJson(res, e.statusCode || 500, { ok: false, message: e.message });
@@ -2301,14 +3231,15 @@ const server = http.createServer(async (req, res) => {
 
   // Page: Viewer
   if (url.pathname === '/' || url.pathname === '/index.html') {
-    const files = walk(currentDir);
+    const treeData = getWorkspaceTreeData(currentDir, { forceSync: false });
     const rel = url.searchParams.get('path') || '';
-    let mainHtml = welcomeMainHtml(files);
+    let mainHtml = welcomeMainHtml(treeData.files);
     let title = 'MD Live Server';
 
     if (rel) {
       const abs = safePath(rel);
       if (abs && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        watchActiveFile(abs);
         const md = fs.readFileSync(abs, 'utf8');
         const body = marked.parse(md);
         title = path.basename(rel) + ' — MD Live Server';
@@ -2320,6 +3251,7 @@ const server = http.createServer(async (req, res) => {
           <article id="doc-article">${body}</article>
         `;
       } else {
+        watchActiveFile(null);
         mainHtml = `
           <div style="padding:20px 0;">
             <p style="color:#cf222e;font-weight:600;">⚠️ File không tồn tại hoặc ngoài phạm vi thư mục tài liệu hiện tại.</p>
@@ -2327,9 +3259,11 @@ const server = http.createServer(async (req, res) => {
           </div>
         `;
       }
+    } else {
+      watchActiveFile(null);
     }
 
-    const html = shell(title, sidebarHtml(files, rel), mainHtml, rel);
+    const html = shell(title, sidebarHtml(treeData, rel), mainHtml, rel);
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(html);
     return;
@@ -2367,10 +3301,10 @@ function startServer(portToTry, attempt = 0) {
   const onListening = () => {
     server.removeListener('error', onError);
     activePort = server.address().port;
-    restartWatcher();
+    const treeData = getWorkspaceTreeData(currentDir, { forceSync: false });
     const displayUrl = getDisplayUrl(activePort);
     console.log(`\n🚀 MD Live Server is running at: ${displayUrl}`);
-    console.log(`📁 Serving documents from:      ${currentDir}`);
+    console.log(`📁 Serving documents from:      ${currentDir} (${treeData.files.length} files cached)`);
     console.log(`🤖 AI Agent Integration:        ${AGENT_ENABLED ? `Enabled (${AGENT_COMMAND})` : 'Disabled'}`);
     console.log(`📝 Notes saved to:              ${getNotesDir()}\n`);
     if (AUTO_OPEN) {
