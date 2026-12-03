@@ -20,9 +20,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     fs,
-    net::SocketAddr,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
@@ -173,9 +171,7 @@ fn resolve_app_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         // If running from target/release/md-live-server, walk up to project root if md-server.mjs / icon.png exists
         for anc in exe.ancestors().skip(1) {
-            if anc.join("node_modules/mermaid/dist/mermaid.min.js").is_file()
-                || anc.join("Cargo.toml").is_file()
-            {
+            if anc.join("assets/mermaid.min.js").is_file() || anc.join("Cargo.toml").is_file() {
                 return anc.to_path_buf();
             }
         }
@@ -279,7 +275,7 @@ async fn async_main() -> Result<(), String> {
     let (events_tx, _) = broadcast::channel(64);
     let shutdown = Arc::new(Notify::new());
     let disk_cache = load_tree_cache(&app_root);
-    let mermaid_js_path = app_root.join("node_modules/mermaid/dist/mermaid.min.js");
+    let mermaid_js_path = app_root.join("assets/mermaid.min.js");
 
     let state = Arc::new(AppState {
         app_root: app_root.clone(),

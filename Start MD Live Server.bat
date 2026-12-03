@@ -1,11 +1,16 @@
 @echo off
 cd /d "%~dp0"
-echo Starting MD Live Server...
-where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo Node.js not found. Please install Node.js 18 or higher from https://nodejs.org/
-  pause
-  exit /b 1
+set "RUST_BIN=%~dp0target\release\md-live-server.exe"
+if not exist "%RUST_BIN%" (
+  echo Building MD Live Server with Cargo...
+  where cargo >nul 2>nul
+  if %errorlevel% neq 0 (
+    echo Cargo/Rust not found. Please install Rust from https://rustup.rs/
+    pause
+    exit /b 1
+  )
+  cargo build --release
+  if %errorlevel% neq 0 pause & exit /b 1
 )
-node "%~dp0md-server.mjs" --open
+"%RUST_BIN%" --open
 if %errorlevel% neq 0 pause

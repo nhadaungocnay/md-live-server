@@ -1,129 +1,75 @@
-# 🚀 MD Live Server (`md-live-server`)
+# 🚀 MD Live Server (`v2.0.0 — Rust Engine`)
 
-> **Local Markdown Viewer App & Live Documentation Server with Native Picker, Drag & Drop, Real-time Live Reload, Highlight Annotation & AI Agent Integration.**
+> **Ứng dụng xem Markdown cục bộ siêu nhẹ bằng Rust (`axum` + `pulldown-cmark` + `tokio`), tích hợp Native macOS App cửa sổ độc lập, Cây thư mục đa cấp có Cache, Vẽ sơ đồ Mermaid offline, Highlight-to-Note & Multi-Agent (ACP + OpenAI-Compatible API).**
 
-[![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
+[![Rust](https://img.shields.io/badge/rust-%3E%3D1.85-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Zero Build](https://img.shields.io/badge/build-zero--step-orange.svg)]()
+[![RAM](https://img.shields.io/badge/server%20RAM-~15%20MB-brightgreen.svg)]()
 
-`md-live-server` là ứng dụng local gọn nhẹ giúp bạn xem, tra cứu tài liệu Markdown (`.md`) trực tiếp trên trình duyệt theo thời gian thực mà **không cần cấu hình `.env` thủ công**, tích hợp chọn thư mục/file từ giao diện, kéo thả (Drag & Drop), ghi chú nhanh và giao tiếp trực tiếp với **AI Agent (Google Antigravity, Claude Code, custom CLI)**.
+`md-live-server` đã được viết lại hoàn toàn bằng **Rust** (loại bỏ Node.js), đóng gói thành 1 file binary duy nhất (~3 MB), tiêu thụ chỉ **~15 MB RAM** cho server ngay cả khi mở workspace hơn **6.700 file `.md`**.
 
 ---
 
 ## ✨ Tính năng nổi bật
 
-- 🖱️ **Click-to-Run Local App**: Double-click vào **`MD Live Server.app`** (macOS) hoặc `Start MD Live Server.command` / `Start MD Live Server.bat` để tự khởi chạy server ngầm và mở trình duyệt ngay lập tức. Nếu server đã chạy sẵn, app tự động mở tab mới mà không báo lỗi trùng cổng.
-- 📂 **Chọn Thư mục / File trực tiếp trên giao diện**:
-  - Nút **Chọn thư mục** / **Chọn file** mở hộp thoại Finder (macOS), Explorer (Windows) hoặc Zenity/KDialog (Linux).
-  - Nút **Nhập đường dẫn thủ công** hỗ trợ dán nhanh đường dẫn tuyệt đối hoặc dạng `~/...`.
-- 📥 **Kéo & Thả (Drag & Drop) toàn màn hình**: Kéo thả 1 file `.md` lẻ, nhiều file hoặc cả thư mục chứa nhiều thư mục con trực tiếp vào cửa sổ trình duyệt để xem ngay.
-- 🕒 **Tự nhớ & Lịch sử thư mục gần đây**: Tự động lưu thư mục đang mở và danh sách `recentDirs` vào `.md-server-config.json` (không cần file `.env`).
-- 🔄 **Live Reload (SSE)**: Tự động cập nhật nội dung đang đọc ngay khi file `.md` trên ổ cứng thay đổi.
-- 🔍 **Cây thư mục trực quan & Tìm kiếm nhanh**: Duyệt toàn bộ cấu trúc thư mục tài liệu với ô search filter thời gian thực.
-- 📝 **Highlight-to-Note & 🤖 AI Agent Streaming (SSE)**: Bôi đen bất kỳ đoạn văn bản nào trên trang để tạo ghi chú hoặc gửi chỉ thị trực tiếp đến AI Agent.
-- 🔌 **Nút tắt Server ngay trên web**: Chủ động dừng server chạy ngầm bất cứ lúc nào từ footer thanh bên trái.
-- 📄 **CLI Convert tĩnh (`md2html`)**: Đi kèm script convert Markdown sang HTML độc lập (standalone).
+- ⚡ **Siêu nhẹ với Rust**: Binary độc lập `~3 MB`, server chỉ tốn `~15 MB RAM`, `0% CPU` khi đứng yên, không cần cài Node.js.
+- 🖥️ **Native macOS App cửa sổ riêng**: `MD Live Server.app` (Cocoa + WKWebView) mở trực tiếp trong cửa sổ độc lập (không thanh địa chỉ), hỗ trợ **tắt đồng bộ 2 chiều** (đóng app tự tắt server, bấm **🔌 Tắt Server** tự đóng app) và **kéo thả từ Finder**.
+- 📂 **Chọn Thư mục / File trực tiếp trên giao diện (Không cần `.env`)**:
+  - Hộp thoại Finder / Explorer / Zenity tích hợp sẵn (**Chọn thư mục** / **Chọn file** / **Nhập đường dẫn**).
+  - Kéo & thả (Drag & Drop) file `.md` lẻ hoặc nguyên thư mục vào cửa sổ app.
+  - Tự nhớ thư mục đang mở và lịch sử **Mở gần đây** trong `.md-server-config.json`.
+- 🌲 **Cây thư mục đa cấp & Cache tức thì**:
+  - Lưu cấu trúc cây thư mục vào `.md-tree-cache.json` để mở lại hàng nghìn file trong vài mili-giây, không kích hoạt quét ổ cứng lặp lại (`mdsync`).
+  - Nút **`🔄 Sync`** chủ động đồng bộ lại cây thư mục khi có file mới.
+  - Live Reload (`SSE`) chỉ theo dõi **đúng 1 file `.md` đang mở**.
+- 📊 **Vẽ sơ đồ Mermaid offline**: Tự động render các khối ```` ```mermaid ```` (`flowchart`, `sequenceDiagram`, `erDiagram`...) bằng `assets/mermaid.min.js` tích hợp sẵn, kèm nút chuyển nhanh **Sơ đồ / Code**.
+- 🤖 **Hybrid Multi-Agent (CLI) & Multi-Provider (API / Local LLM)**:
+  - **Nhóm Agents (CLI)**: Antigravity (`agy`), Claude Code, Codex CLI, Gemini CLI, OpenCode CLI, và **thêm mới / xóa không giới hạn** các Agent CLI khác.
+  - **Nhóm Providers (API / Local)**: Google Gemini API, OpenAI, OpenRouter, Ollama (Local), và **thêm mới / xóa** bất kỳ endpoint OpenAI-compatible nào.
+  - **Tự tải danh sách Model (ACP)**: Giao tiếp chuẩn **Agent Client Protocol (`<cli> acp`)** giống OpenMausBot hoặc `GET /models` để tự động nạp danh sách model thật mà không cần hardcode.
+  - Hỗ trợ **gửi kèm nội dung file đang mở**, **⏹ Dừng** stream giữa chừng, và tự lưu log vào `.notes/`.
 
 ---
 
-## 📦 Cài đặt
+## 📦 Cài đặt & Build từ mã nguồn
 
-### Yêu cầu hệ thống
-- **Node.js** >= `18.0.0` (Khuyên dùng `20.x` hoặc `22.x+`)
+### Yêu cầu
+- **Rust / Cargo** (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
 
-### Clone & Cài đặt Dependencies
+### Build bản Release
 
 ```bash
-# Clone repository
 git clone https://github.com/nhadaungocnay/md-live-server.git
 cd md-live-server
 
-# Cài đặt thư viện (chỉ phụ thuộc vào thư viện parse Markdown 'marked')
-npm install
+cargo build --release
 ```
+
+Binary sau khi build nằm tại: `target/release/md-live-server` (hoặc `target\release\md-live-server.exe` trên Windows).
 
 ---
 
 ## 🚀 Hướng dẫn sử dụng
 
-### Cách 1: Mở như một App Local (Khuyên dùng)
+### 1. Chạy như App Local
+- **macOS**: Double-click **`MD Live Server.app`** (hoặc copy vào `/Applications/MD Live Server.app`) hoặc **`Start MD Live Server.command`**.
+- **Windows**: Double-click **`Start MD Live Server.bat`**.
 
-- **macOS**: Double-click vào **`MD Live Server.app`** (có thể kéo vào Dock để dùng hàng ngày) hoặc **`Start MD Live Server.command`**.
-- **Windows**: Double-click vào **`Start MD Live Server.bat`**.
-- **Từ dòng lệnh**:
-  ```bash
-  npm run app
-  ```
-
-App sẽ tự động:
-1. Khởi chạy web server tại `http://localhost:3456` (tự động tăng port nếu cổng bị chiếm bởi ứng dụng khác).
-2. Tự động mở trình duyệt mặc định.
-3. Nhớ thư mục tài liệu bạn đã mở ở lần trước.
-
-### Cách 2: Chạy qua CLI & Tùy chọn dòng lệnh
+### 2. Chạy qua CLI
 
 ```bash
-# Chạy server thông thường (không tự mở trình duyệt)
-npm start
+# Chạy server tại http://localhost:3456
+./target/release/md-live-server
 
-# Khởi động và tự mở trình duyệt
-node md-server.mjs --open
+# Chạy và tự mở App / trình duyệt
+./target/release/md-live-server --open
 
-# Xem tài liệu trong thư mục cụ thể
-node md-server.mjs ./docs --open
+# Chỉ định thư mục tài liệu & cổng
+./target/release/md-live-server -d ./docs -p 8080 --open
 
-# Đổi cổng và host
-node md-server.mjs -p 8080 -H 0.0.0.0
-
-# Tắt tích hợp AI Agent
-node md-server.mjs --no-agent
-
-# Tùy chỉnh câu lệnh gọi AI Agent khác (ví dụ Claude CLI)
-node md-server.mjs --agent-cmd "claude --continue"
+# Tắt tính năng AI Agent
+./target/release/md-live-server --no-agent
 ```
-
----
-
-## ⚙️ Cấu hình `.env` (Tùy chọn)
-
-Bạn **không cần** tạo file `.env` nếu chọn thư mục trực tiếp trên giao diện. File `.env` vẫn được hỗ trợ làm cấu hình dự phòng nếu muốn cố định cổng, lệnh AI Agent hoặc đường dẫn mặc định:
-
-| Biến môi trường | Mặc định | Ý nghĩa / Mô tả |
-| :--- | :--- | :--- |
-| `PORT` | `3456` | Cổng HTTP Server sẽ lắng nghe |
-| `HOST` | `localhost` | Host binding (`localhost` hoặc `0.0.0.0`) |
-| `DOCS_DIR` | `./sample` | Đường dẫn dự phòng nếu chưa chọn thư mục trên UI |
-| `NOTES_DIR` | `<currentDir>/.notes` | Thư mục lưu các ghi chú tạo từ web viewer |
-| `AGENT_ENABLED` | `true` | Bật / tắt tính năng gọi AI Agent (`true`/`false`) |
-| `AGENT_COMMAND` | `agy --continue --print` | Lệnh CLI kích hoạt AI Agent |
-| `AUTO_OPEN` | `false` | Tự động mở trình duyệt khi chạy (`true`/`false`) |
-
----
-
-### Chuyển đổi Markdown sang HTML tĩnh (`md2html`)
-
-```bash
-# Chuyển đổi toàn bộ tài liệu trong thư mục mặc định
-npm run convert
-
-# Chuyển đổi 1 file cụ thể và tự động mở trình duyệt
-node md2html.mjs docs/API_Spec.md --open
-
-# Chuyển đổi một thư mục chỉ định
-node md2html.mjs ./docs
-```
-
----
-
-## 🤖 Tích hợp AI Agent hoạt động như thế nào?
-
-1. Khi bạn duyệt tài liệu trên web, bôi đen một đoạn nội dung bất kỳ.
-2. Popup ghi chú sẽ xuất hiện -> Nhập yêu cầu của bạn.
-3. Nhấn **"Gửi Agent"**:
-   - Hệ thống tự động tạo một file log ghi chú trong `<currentDir>/.notes/`.
-   - Lệnh `AGENT_COMMAND` (mặc định `agy --continue --print`) được gọi ngầm dưới nền.
-   - Quá trình suy luận và câu trả lời của Agent được **stream qua Server-Sent Events (SSE)** về khung chat nổi góc dưới màn hình.
-   - Kết quả phản hồi cũng được tự động append vào file log để lưu vết.
 
 ---
 
@@ -131,16 +77,23 @@ node md2html.mjs ./docs
 
 ```text
 md-live-server/
-├── MD Live Server.app/          # macOS click-to-run Local App bundle
-├── Start MD Live Server.command # macOS click-to-run Terminal launcher
-├── Start MD Live Server.bat     # Windows click-to-run launcher
-├── .env.example                 # File mẫu cấu hình biến môi trường (tùy chọn)
-├── .gitignore                   # Danh sách file / thư mục bỏ qua khi commit
-├── LICENSE                      # Giấy phép MIT
-├── package.json                 # Định nghĩa package và dependencies
-├── README.md                    # Tài liệu hướng dẫn sử dụng
-├── md-server.mjs                # Core Web Server, Pickers, Drop & AI Agent engine
-└── md2html.mjs                  # CLI Batch Converter Markdown -> Static HTML
+├── Cargo.toml                   # Cấu hình & dependencies Rust
+├── Cargo.lock                   # Lockfile các crate
+├── src/
+│   ├── main.rs                  # Axum HTTP server, API routes & SSE
+│   ├── config.rs                # Quản lý .md-server-config.json, .md-tree-cache.json, .env
+│   ├── providers.rs             # Multi-Agent CLI (ACP) & OpenAI-compatible HTTP streaming
+│   └── ui.rs                    # Giao diện HTML/CSS/JS, Cây thư mục, Mermaid & Modal
+├── assets/
+│   └── mermaid.min.js           # Bundle Mermaid chạy offline
+├── icon.png                     # Icon ứng dụng & PWA
+├── macos-app.m                  # Native macOS App wrapper (Cocoa + WKWebView)
+├── MD Live Server.app/          # macOS App Bundle
+├── Start MD Live Server.command # macOS Terminal launcher
+├── Start MD Live Server.bat     # Windows launcher
+├── .gitignore
+├── LICENSE
+└── README.md
 ```
 
 ---
