@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -588,4 +588,217 @@ pub async fn stream_agent_response(
             message: format!("Loại provider không được hỗ trợ: {}", provider.provider_type),
         })
         .await;
+}
+
+async fn fetch_models_via_acp(cmd_tokens: &[String], cwd: &Path) -> Result<Vec<String>, String> {
+    let Some(first) = cmd_tokens.first() else {
+        return Err("Lệnh CLI trống".into());
+    };
+    let lower_first = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut acp_args: Vec<String> = Vec::new();
+    let cmd_exe = first.clone();
+    if cmd_tokens.iter().any(|t| t == "acp") || lower_first.ends_with("-acp") {
+        acp_args.extend(cmd_tokens[1..].iter().cloned());
+    } else {
+        acp_args.push("acp".into());
+    }
+
+    let mut child = Command::new(&cmd_exe)
+        .args(&acp_args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Không khởi chạy được ACP: {e}"))?;
+
+    let mut stdin = child.stdin.take().ok_or("No stdin")?;
+    let stdout = child.stdout.take().ok_or("No stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": { "name": "md-live-server", "version": "2.0.0" }
+        }
+    });
+    let init_line = format!("{init_req}\n");
+    stdin.write_all(init_line.as_bytes()).await.map_err(|e| e.to_string())?;
+    let _ = stdin.flush().await;
+
+    let session_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": []
+        }
+    });
+
+    let mut sent_session = false;
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let id = val.get("id").and_then(|v| v.as_i64());
+            if id == Some(1) && !sent_session {
+                sent_session = true;
+                let s_line = format!("{session_req}\n");
+                stdin.write_all(s_line.as_bytes()).await.map_err(|e| e.to_string())?;
+                let _ = stdin.flush().await;
+            } else if id == Some(2) {
+                let mut models = Vec::new();
+                if let Some(arr) = val.pointer("/result/models/availableModels").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(m) = item
+                            .get("modelId")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            models.push(m.to_string());
+                        }
+                    }
+                }
+                if let Some(opts) = val.pointer("/result/configOptions").and_then(|v| v.as_array()) {
+                    for opt in opts {
+                        if opt.get("category").and_then(|v| v.as_str()) == Some("model")
+                            && let Some(choices) = opt.get("options").and_then(|v| v.as_array())
+                        {
+                            for ch in choices {
+                                if let Some(m) = ch
+                                    .get("value")
+                                    .or_else(|| ch.get("id"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    models.push(m.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                models.dedup();
+                return Ok(models);
+            }
+        }
+        Err("ACP stream đóng trước khi trả session/new".to_string())
+    })
+    .await;
+
+    let _ = child.kill().await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err("ACP timeout (10s)".into()),
+    }
+}
+
+pub async fn fetch_provider_models(provider: &ProviderConfig, cwd: &Path) -> Result<Vec<String>, String> {
+    if provider.provider_type == "cli" {
+        let tokens = split_command_args(&provider.command);
+        let Some(cmd) = tokens.first() else {
+            return Ok(Vec::new());
+        };
+        let cmd_name = Path::new(cmd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Tier 1: Unified ACP (Agent Client Protocol) discovery (like OpenMausBot)
+        if let Ok(acp_models) = fetch_models_via_acp(&tokens, cwd).await
+            && !acp_models.is_empty()
+        {
+            return Ok(acp_models);
+        }
+
+        // Tier 2: `<cmd> models` subcommand fallback
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            Command::new(cmd).arg("models").output(),
+        )
+        .await
+            && out.status.success()
+        {
+            let mut models: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.split('\t').next())
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && !id.contains(' ') && !id.starts_with("INFO") && !id.starts_with("WARN"))
+                .map(String::from)
+                .collect();
+            models.dedup();
+            if !models.is_empty() {
+                return Ok(models);
+            }
+        }
+
+        // Tier 3: Known CLI preset suggestions
+        if cmd_name.starts_with("claude") {
+            return Ok(vec!["sonnet".into(), "opus".into(), "haiku".into()]);
+        }
+        if cmd_name.starts_with("codex") {
+            return Ok(vec!["o3".into(), "o4-mini".into(), "gpt-5".into(), "gpt-4.1".into()]);
+        }
+        if cmd_name.starts_with("gemini") {
+            return Ok(vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()]);
+        }
+        return Ok(Vec::new());
+    }
+
+    if provider.provider_type == "openai" {
+        let base_url = provider.base_url.trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            return Err("Chưa cấu hình Base URL.".into());
+        }
+        if provider.requires_key && provider.api_key.trim().is_empty() {
+            return Err("Cần nhập API Key để tải danh sách model.".into());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let mut req = client.get(format!("{base_url}/models"));
+        if !provider.api_key.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
+        }
+
+        let res = req.send().await.map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status = res.status().as_u16();
+            let text = res.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {text}"));
+        }
+
+        let json_val: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+        let mut models: Vec<String> = json_val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        models.dedup();
+        return Ok(models);
+    }
+
+    Ok(Vec::new())
 }

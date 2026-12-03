@@ -37,8 +37,8 @@ use config::{
     save_tree_cache, walk_markdown_files,
 };
 use providers::{
-    AgentStreamEvent, ProviderConfig, merge_agent_config, sanitize_agents_for_client,
-    stream_agent_response,
+    AgentStreamEvent, ProviderConfig, fetch_provider_models, merge_agent_config,
+    sanitize_agents_for_client, stream_agent_response,
 };
 use ui::{
     ICON_PNG, escape_html, render_markdown, shell_html, sidebar_html, welcome_main_html,
@@ -351,6 +351,7 @@ async fn async_main() -> Result<(), String> {
             get(api_get_agents).post(api_post_agents).delete(api_delete_agents),
         )
         .route("/api/agents/test", post(api_test_agent))
+        .route("/api/agents/models", post(api_list_agent_models))
         .route("/api/note", post(api_note))
         .route("/api/events", get(api_events))
         .route("/api/shutdown", post(api_shutdown))
@@ -1019,6 +1020,47 @@ async fn api_test_agent(
         }
     }
     Json(json!({ "ok": true, "reply": "OK" }))
+}
+
+async fn api_list_agent_models(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TestAgentPayload>,
+) -> Json<Value> {
+    let id = body.provider.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let saved = {
+        let cfg = state.config.read().unwrap();
+        cfg.agents
+            .as_ref()
+            .and_then(|a| a.providers.iter().find(|p| p.id == id).cloned())
+    };
+    let Some(mut p) = saved else {
+        return Json(json!({ "ok": false, "error": "Provider không tồn tại." }));
+    };
+
+    if p.provider_type == "cli" {
+        if let Some(c) = body.provider.get("command").and_then(|v| v.as_str()) {
+            p.command = c.to_string();
+        }
+    } else {
+        if let Some(b) = body.provider.get("baseUrl").and_then(|v| v.as_str()) {
+            p.base_url = b.to_string();
+        }
+        if let Some(k) = body
+            .provider
+            .get("apiKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            p.api_key = k.to_string();
+        }
+    }
+
+    let cur_dir = state.current_dir.read().unwrap().clone();
+    match fetch_provider_models(&p, &cur_dir).await {
+        Ok(models) => Json(json!({ "ok": true, "models": models })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 #[derive(Deserialize)]

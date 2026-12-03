@@ -873,12 +873,34 @@ pub fn shell_html(
       let fieldsHtml = '<div style="display:flex;align-items:center;justify-content:space-between;"><strong style="font-size:15px;">' + p.name + '</strong><label style="font-size:12px;display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="cfg-enabled" ' + (p.enabled ? 'checked' : '') + '> Bật trong danh sách</label></div>';
       if (p.custom) fieldsHtml += '<div class="agent-field"><label>Tên hiển thị</label><input type="text" id="cfg-name" value="' + (p.name || '').replace(/"/g, '&quot;') + '"></div>';
       if (p.type === 'cli') {{
-        fieldsHtml += '<div class="agent-field"><label>Lệnh CLI (Command)</label><input type="text" id="cfg-command" value="' + (p.command || '').replace(/"/g, '&quot;') + '"></div><div class="agent-field"><label>Model (tùy chọn — tự gắn cờ ' + (p.modelFlag || '--model') + ')</label><input type="text" id="cfg-cli-model" value="' + (p.model || '').replace(/"/g, '&quot;') + '"></div><div style="font-size:12px;color:#57606a;">Trạng thái: ' + (p.available ? '🟢 Đã cài đặt' : '⚪ Chưa tìm thấy lệnh') + '</div>';
+        fieldsHtml += '<div class="agent-field"><label>Lệnh CLI (Command)</label><input type="text" id="cfg-command" value="' + (p.command || '').replace(/"/g, '&quot;') + '"></div><div class="agent-field"><label>Model (tùy chọn — tự gắn cờ ' + (p.modelFlag || '--model') + ')</label><div style="display:flex;gap:6px;"><input type="text" id="cfg-cli-model" list="model-suggestions" value="' + (p.model || '').replace(/"/g, '&quot;') + '" placeholder="Chọn hoặc nhập tên model..."><button type="button" class="btn-ws" id="btn-load-models" onclick="loadProviderModels(false)" style="flex:0 0 auto;padding:6px 10px;">🔄 Tải</button></div></div><div style="font-size:12px;color:#57606a;">Trạng thái: ' + (p.available ? '🟢 Đã cài đặt' : '⚪ Chưa tìm thấy lệnh') + '</div>';
       }} else {{
-        fieldsHtml += '<div class="agent-field"><label>Base URL</label><input type="text" id="cfg-baseurl" value="' + (p.baseUrl || '').replace(/"/g, '&quot;') + '"></div><div class="agent-field"><label>Model</label><input type="text" id="cfg-model" value="' + (p.model || '').replace(/"/g, '&quot;') + '"></div><div class="agent-field"><label>API Key ' + (p.hasApiKey ? '(Đã lưu)' : '') + '</label><input type="password" id="cfg-apikey" placeholder="' + (p.hasApiKey ? '••••••••••••' : 'Nhập API Key...') + '"></div>';
+        fieldsHtml += '<div class="agent-field"><label>Base URL</label><input type="text" id="cfg-baseurl" value="' + (p.baseUrl || '').replace(/"/g, '&quot;') + '"></div><div class="agent-field"><label>Model</label><div style="display:flex;gap:6px;"><input type="text" id="cfg-model" list="model-suggestions" value="' + (p.model || '').replace(/"/g, '&quot;') + '" placeholder="Chọn hoặc nhập tên model..."><button type="button" class="btn-ws" id="btn-load-models" onclick="loadProviderModels(false)" style="flex:0 0 auto;padding:6px 10px;">🔄 Tải</button></div></div><div class="agent-field"><label>API Key ' + (p.hasApiKey ? '(Đã lưu)' : '') + '</label><input type="password" id="cfg-apikey" placeholder="' + (p.hasApiKey ? '••••••••••••' : 'Nhập API Key...') + '"></div>';
       }}
-      fieldsHtml += '<div id="cfg-test-result" style="font-size:12px;min-height:18px;"></div><div class="agent-form-actions">' + (p.custom ? '<button type="button" class="btn-ws" data-id="' + p.id + '" onclick="deleteAgentItem(this.dataset.id)" style="color:#cf222e;margin-right:auto;">🗑 Xóa</button>' : '') + '<button type="button" class="btn-ws" onclick="testAgentConnection()">🧪 Test kết nối</button><button type="button" class="btn-ws btn-primary" onclick="saveAgentSettings()">💾 Lưu &amp; Chọn</button></div>';
+      fieldsHtml += '<datalist id="model-suggestions"></datalist><div id="cfg-test-result" style="font-size:12px;min-height:18px;"></div><div class="agent-form-actions">' + (p.custom ? '<button type="button" class="btn-ws" data-id="' + p.id + '" onclick="deleteAgentItem(this.dataset.id)" style="color:#cf222e;margin-right:auto;">🗑 Xóa</button>' : '') + '<button type="button" class="btn-ws" onclick="testAgentConnection()">🧪 Test kết nối</button><button type="button" class="btn-ws btn-primary" onclick="saveAgentSettings()">💾 Lưu &amp; Chọn</button></div>';
       formEl.innerHTML = fieldsHtml;
+      loadProviderModels(true);
+    }}
+    async function loadProviderModels(silent) {{
+      const updated = collectEditedProvider();
+      if (!updated) return;
+      const btn = document.getElementById('btn-load-models');
+      if (btn && !silent) {{ btn.disabled = true; btn.textContent = '⏳...'; }}
+      try {{
+        const res = await fetch('/api/agents/models', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify({{ provider: updated }}) }});
+        const j = await res.json();
+        const dl = document.getElementById('model-suggestions');
+        if (j.ok && Array.isArray(j.models)) {{
+          if (dl) dl.innerHTML = j.models.map(m => '<option value="' + m.replace(/"/g, '&quot;') + '"></option>').join('');
+          if (!silent) showToast(j.models.length ? ('✅ Đã tải ' + j.models.length + ' model') : 'Không có model gợi ý, hãy nhập tay');
+        }} else if (!silent) {{
+          showToast(j.error || 'Không tải được danh sách model', true);
+        }}
+      }} catch (e) {{
+        if (!silent) showToast('Lỗi tải model: ' + e.message, true);
+      }} finally {{
+        if (btn && !silent) {{ btn.disabled = false; btn.textContent = '🔄 Tải'; }}
+      }}
     }}
     async function createNewProvider() {{
       const isApi = creatingGroup === 'provider';
